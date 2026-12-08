@@ -1,0 +1,26 @@
+{
+  "protocol_id": "lucky-seed-42-mirage",
+  "name": "Lucky Seed-42 Synthetic Mirage Check",
+  "created_at": "2026-12-08T06:50:10+00:00",
+  "seeds": [
+    42,
+    101,
+    202,
+    303,
+    404
+  ],
+  "metric": "accuracy",
+  "direction": "higher",
+  "baseline_cmd": "python run_experiment.py --arm baseline --seed {seed} --out {out_json}",
+  "candidate_cmd": "python run_experiment.py --arm candidate --seed {seed} --out {out_json}",
+  "fixed_split": true,
+  "max_runs": 10,
+  "timeout_sec": 30,
+  "failure_policy": "record_and_continue",
+  "lucky_seed": 42,
+  "notes": "Synthetic deterministic-per-seed benchmark showing a Seed-42 rank flip.",
+  "schema_version": "1.0",
+  "protocol_hash": "d8ec24d74bb6717a33a8fcf30f65568dcc0d0c6949c40edb6b46af24ab08eace",
+  "verification_status": "SEALED",
+  "amendment_reasons": []
+}

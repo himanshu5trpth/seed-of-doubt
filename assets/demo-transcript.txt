@@ -1,0 +1,74 @@
+$ seedcheck --version
+Seed of Doubt (seedcheck) 0.1.0
+
+$ seedcheck scan examples/lucky-seed-42/leaky_train.py
+=== Seed of Doubt (seedcheck v0.1.0) ===
+Overall Status : [FAIL]
+Run Mode       : scan_only
+
+Determinism AST Scan (C:\Users\himan\PycharmProjects\Here I make my Skills\seed-of-doubt\seed-of-doubt\examples\lucky-seed-42\leaky_train.py): [FAIL]
+  Summary      : Static AST scan complete: 4 failure(s), 3 warning(s). User code was not executed or modified.
+  Frameworks   : sklearn, torch
+  [WARNING] DET-01 Missing CLI Seed Parameter: No argparse '--seed' option found; multi-seed runner may be unable to vary seeds via CLI flags.
+  [FAIL   ] DET-02 Unseeded Python / NumPy RNG: RNG calls detected without matching seeding: random.seed(seed).
+  [FAIL   ] DET-03 PyTorch Imported Without torch.manual_seed: Script imports torch but never calls torch.manual_seed(...) or seed_everything(...).
+  [FAIL   ] DET-04 Unseeded Data Split or Fold Shuffler (L13): Found 1 unseeded splitter call(s) (train_test_split without fixed random_state).
+  [FAIL   ] DET-05 cudnn.benchmark = True Enabled (L16): cuDNN autotuning picks non-deterministic kernels across runs.
+  [WARNING] DET-07 No Clear Metric Output Detected: No json.dump(s) or metric print statement found in AST.
+  [WARNING] DET-08 Seed=42 Default Footprint (L8): Hardcoded seed=42 default at line 8. No CLI override detected: one lucky seed=42 is not a result.
+
+$ seedcheck demo --verbose
+=== Seed of Doubt (seedcheck v0.1.0) ===
+Overall Status : [FAIL] SEED-42 MIRAGE
+Reviewer Note  : One lucky seed (42) fooled the leaderboard; across the full protocol the candidate loses.
+Run Mode       : demo_live
+
+Pre-Registration Protocol:
+  ID / Name    : lucky-seed-42-mirage (Lucky Seed-42 Synthetic Mirage Check)
+  Seal Status  : SEALED (sha256: d8ec24d74bb6717a...)
+  Seeds (5)    : [42, 101, 202, 303, 404]
+  Metric       : accuracy (higher is better) | fixed_split=True
+  Budget Caps  : max_runs=10, timeout_sec=30, policy=record_and_continue
+
+Multi-Seed Arm Summary:
+  Arm         OK/Plan  Crash  Mean +/- SD          Median [IQR]           Min..Max         
+  baseline    5/5      0      0.8184 +/- 0.0046    0.8190 [0.0050]        0.8120..0.8240   
+  candidate   5/5      0      0.7976 +/- 0.0285    0.7890 [0.0170]        0.7740..0.8460   
+
+Paired Comparison & Seed-42 Mirage Check:
+  Paired OK    : 5/5 | Win/Tie/Loss = 1/0/4
+  Delta (imp.) : mean -0.0208, median -0.0320, SD 0.0327
+  Mirage Gate  : [FAIL] Rank flip detected: candidate wins on lucky seed 42 (0.8460 vs 0.8120, delta +0.0340), but loses across all 5 paired seeds (mean delta -0.0208, median delta -0.0320, W/T/L 1/0/4).
+
+Small-n notice (n=5 paired seeds): low sample size has weak power for p-values or asymptotic normal CIs. Seedcheck reports exact per-seed paired deltas, median, IQR, min-max range, and win/tie/loss counts instead of manufacturing false significance.
+
+Determinism AST Scan (C:\Users\himan\PycharmProjects\Here I make my Skills\seed-of-doubt\seed-of-doubt\examples\lucky-seed-42\run_experiment.py): [PASS]
+  Summary      : Static AST scan complete: 0 failure(s), 0 warning(s). User code was not executed or modified.
+  Frameworks   : stdlib only
+  [PASS   ] DET-01 Parameterized Seed Flag: Found CLI seed flag(s): --seed, --crash-seed.
+  [PASS   ] DET-02 Python / NumPy RNG Seeded: Detected RNG seed calls: random.seed@L47, random.Random@L53.
+  [NOT_RUN] DET-03 PyTorch Seeding: PyTorch is not imported in this script.
+  [PASS   ] DET-04 Data Split & Loader Determinism: No unseeded train_test_split, shuffled KFold, or unguarded DataLoader(shuffle=True) calls found.
+  [NOT_RUN] DET-05 PyTorch Deterministic Backend Flags: PyTorch is not imported in this script.
+  [PASS   ] DET-06 PYTHONHASHSEED Referenced: Script checks or references PYTHONHASHSEED; seedcheck runner also pins PYTHONHASHSEED=<seed> per subprocess.
+  [PASS   ] DET-07 Machine-Readable Metric Output Detected: Found metric emission pattern(s): json.dumps@L88, json.dumps@L87.
+  [PASS   ] DET-08 Seed=42 Default Footprint (L75): Hardcoded seed=42 default at line 75. CLI '--seed' allows overriding, but keep multi-seed pre-registration active.
+            Fix: Pre-register at least 5 diverse seeds (e.g. 42, 101, 202, 303, 404) before running candidate comparisons.
+
+Per-Seed Trial Ledger:
+  baseline   seed=42    [OK            ] accuracy=0.8120 (0.157s)
+  baseline   seed=101   [OK            ] accuracy=0.8190 (0.156s)
+  baseline   seed=202   [OK            ] accuracy=0.8240 (0.125s)
+  baseline   seed=303   [OK            ] accuracy=0.8160 (0.156s)
+  baseline   seed=404   [OK            ] accuracy=0.8210 (0.125s)
+  candidate  seed=42    [OK            ] accuracy=0.8460 | delta=+0.0340 (0.125s)
+  candidate  seed=101   [OK            ] accuracy=0.7810 | delta=-0.0380 (0.109s)
+  candidate  seed=202   [OK            ] accuracy=0.7740 | delta=-0.0500 (0.141s)
+  candidate  seed=303   [OK            ] accuracy=0.7980 | delta=-0.0180 (0.343s)
+  candidate  seed=404   [OK            ] accuracy=0.7890 | delta=-0.0320 (0.141s)
+
+Environment: Python 3.11.18 on Windows (cpus=12, optional={'torch': None, 'numpy': None, 'sklearn': None})
+Note: Synthetic deterministic-per-seed fixture: candidate shines on seed=42 and fails overall.
+
+$ seedcheck run --protocol examples/lucky-seed-42/protocol.seedcheck.json --format html --output seed_ledger.html
+Wrote report to C:\Users\himan\AppData\Local\Temp\seedcheck-demo-xsna2hl7\seed_ledger.html

@@ -1,0 +1,13 @@
+{
+  "name": "seed-of-doubt-marketplace",
+  "owner": {
+    "name": "Himanshu Tripathi"
+  },
+  "plugins": [
+    {
+      "name": "seed-of-doubt",
+      "source": "./",
+      "description": "Pre-registered multi-seed verification, Python AST determinism scanning, crashed-seed accounting, and Seed-42 mirage detection."
+    }
+  ]
+}

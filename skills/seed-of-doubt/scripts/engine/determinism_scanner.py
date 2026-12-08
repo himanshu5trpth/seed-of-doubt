@@ -1,0 +1,517 @@
+"""Static Python AST determinism scanner (never executes user code)."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+from pathlib import Path
+from typing import Any
+
+from .models import DeterminismAudit, DeterminismFinding, Status
+
+
+def detect_optional_packages() -> dict[str, str | None]:
+    """Detect optional scientific libraries without crashing if absent."""
+    found: dict[str, str | None] = {}
+    for pkg, mod_name in (("torch", "torch"), ("numpy", "numpy"), ("sklearn", "sklearn")):
+        spec = importlib.util.find_spec(mod_name)
+        if spec is None:
+            found[pkg] = None
+        else:
+            try:
+                mod = __import__(mod_name)
+                found[pkg] = str(getattr(mod, "__version__", "installed"))
+            except Exception:
+                found[pkg] = "installed"
+    return found
+
+
+def _dotted_name(node: ast.AST | None) -> str:
+    if node is None:
+        return ""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        prefix = _dotted_name(node.value)
+        return f"{prefix}.{node.attr}" if prefix else node.attr
+    return ""
+
+
+def _const_value(node: ast.AST | None) -> Any:
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+        if isinstance(node.operand.value, (int, float)):
+            return -node.operand.value
+    return None
+
+
+def _kw_map(call: ast.Call) -> dict[str, ast.AST]:
+    return {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+
+
+def scan_script(script_path: Path) -> DeterminismAudit:
+    """Inspect a Python ML/experiment script statically via AST for determinism hazards."""
+    path_str = str(script_path)
+    if not script_path.is_file():
+        return DeterminismAudit(
+            script_path=path_str,
+            overall_status=Status.UNKNOWN,
+            findings=[
+                DeterminismFinding(
+                    rule_id="DET-00",
+                    status=Status.UNKNOWN,
+                    title="Target Script Missing",
+                    detail=f"File does not exist: {script_path}",
+                    recommendation="Provide a valid Python script path via --script.",
+                )
+            ],
+            summary_note="Script not found; static AST scan could not run.",
+        )
+
+    try:
+        source = script_path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(source, filename=path_str)
+    except SyntaxError as err:
+        return DeterminismAudit(
+            script_path=path_str,
+            overall_status=Status.UNKNOWN,
+            findings=[
+                DeterminismFinding(
+                    rule_id="DET-00",
+                    status=Status.UNKNOWN,
+                    title="Python Syntax Error",
+                    line=err.lineno,
+                    detail=f"Could not parse AST: {err.msg}",
+                    recommendation="Fix syntax errors before running determinism checks.",
+                )
+            ],
+            summary_note="AST parse failed; determinism state is UNKNOWN.",
+        )
+
+    lines = source.splitlines()
+
+    def line_snippet(lineno: int | None) -> str:
+        if lineno is None or lineno < 1 or lineno > len(lines):
+            return ""
+        return lines[lineno - 1].strip()[:120]
+
+    imported: set[str] = set()
+    seed_args: list[str] = []
+    seed_calls: list[str] = []
+    metric_emissions: list[str] = []
+
+    has_random_rng_use = False
+    has_np_rng_use = False
+    has_random_seed_call = False
+    has_np_seed_call = False
+    has_torch_seed_call = False
+    has_torch_cuda_seed_call = False
+    uses_cuda = False
+    cudnn_benchmark_true: list[tuple[int, str]] = []
+    has_torch_deterministic_algo = False
+    has_cudnn_deterministic = False
+    unseeded_splits: list[tuple[int, str, str]] = []
+    unseeded_loaders: list[tuple[int, str]] = []
+    hardcoded_42_lines: list[tuple[int, str]] = []
+    reads_pythonhashseed = False
+    uses_set_iter = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                tname = _dotted_name(tgt)
+                if tname.endswith("cudnn.benchmark") and _const_value(node.value) is True:
+                    cudnn_benchmark_true.append((node.lineno, line_snippet(node.lineno)))
+                elif tname.endswith("cudnn.deterministic") and _const_value(node.value) is True:
+                    has_cudnn_deterministic = True
+                elif isinstance(tgt, ast.Name) and tgt.id.lower() in {"seed", "random_seed", "default_seed"}:
+                    if _const_value(node.value) == 42:
+                        hardcoded_42_lines.append((node.lineno, line_snippet(node.lineno)))
+                elif isinstance(tgt, ast.Subscript):
+                    base = _dotted_name(tgt.value)
+                    if base in {"os.environ", "environ"} and _const_value(tgt.slice) == "PYTHONHASHSEED":
+                        reads_pythonhashseed = True
+
+        elif isinstance(node, ast.Call):
+            cname = _dotted_name(node.func)
+            short = cname.split(".")[-1]
+            kws = _kw_map(node)
+
+            # Argparse seed arguments
+            if short == "add_argument":
+                arg_flags = [_const_value(a) for a in node.args if isinstance(_const_value(a), str)]
+                if any("seed" in f.lower() for f in arg_flags):
+                    seed_args.append(", ".join(arg_flags))
+                    if "default" in kws and _const_value(kws["default"]) == 42:
+                        hardcoded_42_lines.append((node.lineno, line_snippet(node.lineno)))
+
+            # Explicit seed calls
+            if cname in {"random.seed"}:
+                has_random_seed_call = True
+                seed_calls.append(f"{cname}@L{node.lineno}")
+            elif cname in {"np.random.seed", "numpy.random.seed", "np.random.default_rng", "numpy.random.default_rng", "Random"} or cname.endswith(".Random"):
+                has_np_seed_call = has_np_seed_call or ("np" in cname or "numpy" in cname)
+                if cname.endswith("Random") and node.args:
+                    has_random_seed_call = True
+                seed_calls.append(f"{cname}@L{node.lineno}")
+            elif cname in {"torch.manual_seed", "torch.random.manual_seed"}:
+                has_torch_seed_call = True
+                seed_calls.append(f"{cname}@L{node.lineno}")
+            elif cname in {"torch.cuda.manual_seed", "torch.cuda.manual_seed_all"}:
+                has_torch_cuda_seed_call = True
+                uses_cuda = True
+                seed_calls.append(f"{cname}@L{node.lineno}")
+            elif cname in {"seed_everything", "pl.seed_everything", "lightning.seed_everything", "tf.random.set_seed"}:
+                has_random_seed_call = True
+                has_np_seed_call = True
+                has_torch_seed_call = True
+                seed_calls.append(f"{cname}@L{node.lineno}")
+
+            # RNG usage
+            if cname.startswith("random.") and cname != "random.seed":
+                has_random_rng_use = True
+            if (cname.startswith("np.random.") or cname.startswith("numpy.random.")) and "seed" not in short and "default_rng" not in short:
+                has_np_rng_use = True
+
+            # PyTorch determinism
+            if cname == "torch.use_deterministic_algorithms" and node.args and _const_value(node.args[0]) is True:
+                has_torch_deterministic_algo = True
+            if cname == "torch.backends.cudnn.deterministic" or "cuda" in cname:
+                if "cuda" in cname:
+                    uses_cuda = True
+
+            # Data splitting & shuffling
+            if short == "train_test_split":
+                rs = kws.get("random_state")
+                if rs is None or _const_value(rs) is None and isinstance(rs, ast.Constant):
+                    unseeded_splits.append((node.lineno, short, line_snippet(node.lineno)))
+                elif rs is None:
+                    unseeded_splits.append((node.lineno, short, line_snippet(node.lineno)))
+            elif short in {"KFold", "StratifiedKFold", "ShuffleSplit", "StratifiedShuffleSplit"}:
+                shuf = kws.get("shuffle")
+                rs = kws.get("random_state")
+                if shuf is not None and _const_value(shuf) is True:
+                    if rs is None or (isinstance(rs, ast.Constant) and rs.value is None):
+                        unseeded_splits.append((node.lineno, short, line_snippet(node.lineno)))
+            elif short == "DataLoader":
+                shuf = kws.get("shuffle")
+                gen = kws.get("generator")
+                if shuf is not None and _const_value(shuf) is True and gen is None:
+                    unseeded_loaders.append((node.lineno, line_snippet(node.lineno)))
+
+            # PYTHONHASHSEED env reads
+            if cname in {"os.environ.get", "os.getenv"} and node.args and _const_value(node.args[0]) == "PYTHONHASHSEED":
+                reads_pythonhashseed = True
+
+            # Metric output detection
+            if cname in {"json.dump", "json.dumps"}:
+                metric_emissions.append(f"{cname}@L{node.lineno}")
+            elif short == "print":
+                txt = line_snippet(node.lineno).lower()
+                if any(tok in txt for tok in ("acc", "loss", "f1", "auc", "rmse", "mae", "score", "metric")):
+                    metric_emissions.append(f"print@L{node.lineno}")
+
+        elif isinstance(node, ast.Attribute):
+            dname = _dotted_name(node)
+            if ".cuda" in dname or dname.endswith(".cuda"):
+                uses_cuda = True
+
+        elif isinstance(node, ast.For) and isinstance(node.iter, ast.Call):
+            if _dotted_name(node.iter.func) == "set":
+                uses_set_iter = True
+
+    if "PYTHONHASHSEED" in source:
+        reads_pythonhashseed = True
+
+    findings: list[DeterminismFinding] = []
+
+    # DET-01: CLI seed parameter
+    if seed_args:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-01",
+                status=Status.PASS,
+                title="Parameterized Seed Flag",
+                detail=f"Found CLI seed flag(s): {', '.join(seed_args)}.",
+            )
+        )
+    else:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-01",
+                status=Status.WARNING,
+                title="Missing CLI Seed Parameter",
+                detail="No argparse '--seed' option found; multi-seed runner may be unable to vary seeds via CLI flags.",
+                recommendation="Expose '--seed' via argparse and route it into all RNGs and splitters.",
+            )
+        )
+
+    # DET-02: Python / NumPy RNG seeding
+    if (has_random_rng_use and not has_random_seed_call) or (has_np_rng_use and not has_np_seed_call):
+        missing = []
+        if has_random_rng_use and not has_random_seed_call:
+            missing.append("random.seed(seed)")
+        if has_np_rng_use and not has_np_seed_call:
+            missing.append("np.random.seed(seed) or np.random.default_rng(seed)")
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-02",
+                status=Status.FAIL,
+                title="Unseeded Python / NumPy RNG",
+                detail=f"RNG calls detected without matching seeding: {', '.join(missing)}.",
+                recommendation="Seed both Python's random module and NumPy's Generator with the trial seed.",
+            )
+        )
+    elif has_random_seed_call or has_np_seed_call:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-02",
+                status=Status.PASS,
+                title="Python / NumPy RNG Seeded",
+                detail=f"Detected RNG seed calls: {', '.join(seed_calls)}.",
+            )
+        )
+    else:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-02",
+                status=Status.NOT_RUN,
+                title="Python / NumPy RNG Usage",
+                detail="No direct random or numpy.random calls detected in script AST.",
+            )
+        )
+
+    # DET-03: PyTorch seeding
+    if "torch" in imported:
+        if not has_torch_seed_call:
+            findings.append(
+                DeterminismFinding(
+                    rule_id="DET-03",
+                    status=Status.FAIL,
+                    title="PyTorch Imported Without torch.manual_seed",
+                    detail="Script imports torch but never calls torch.manual_seed(...) or seed_everything(...).",
+                    recommendation="Call torch.manual_seed(seed) and torch.cuda.manual_seed_all(seed) before model init.",
+                )
+            )
+        elif uses_cuda and not has_torch_cuda_seed_call:
+            findings.append(
+                DeterminismFinding(
+                    rule_id="DET-03",
+                    status=Status.WARNING,
+                    title="CUDA Used Without manual_seed_all",
+                    detail="CUDA calls detected alongside torch.manual_seed, but torch.cuda.manual_seed_all was not found.",
+                    recommendation="Add torch.cuda.manual_seed_all(seed) for multi-GPU/CUDA determinism.",
+                )
+            )
+        else:
+            findings.append(
+                DeterminismFinding(
+                    rule_id="DET-03",
+                    status=Status.PASS,
+                    title="PyTorch Seeded",
+                    detail="Detected torch.manual_seed(...) call.",
+                )
+            )
+    else:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-03",
+                status=Status.NOT_RUN,
+                title="PyTorch Seeding",
+                detail="PyTorch is not imported in this script.",
+            )
+        )
+
+    # DET-04: Unseeded data splits & DataLoaders
+    if unseeded_splits:
+        first_ln, fn_name, snip = unseeded_splits[0]
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-04",
+                status=Status.FAIL,
+                title="Unseeded Data Split or Fold Shuffler",
+                line=first_ln,
+                snippet=snip,
+                detail=f"Found {len(unseeded_splits)} unseeded splitter call(s) ({fn_name} without fixed random_state).",
+                recommendation="Pass a fixed random_state (separate from model seed for fixed-split comparisons) to train_test_split / KFold.",
+            )
+        )
+    elif unseeded_loaders:
+        first_ln, snip = unseeded_loaders[0]
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-04",
+                status=Status.WARNING,
+                title="DataLoader(shuffle=True) Without Explicit Generator",
+                line=first_ln,
+                snippet=snip,
+                detail=f"Found {len(unseeded_loaders)} DataLoader(shuffle=True) call(s) relying on global RNG instead of torch.Generator().manual_seed(seed).",
+                recommendation="Pass generator=torch.Generator().manual_seed(seed) to DataLoader.",
+            )
+        )
+    else:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-04",
+                status=Status.PASS,
+                title="Data Split & Loader Determinism",
+                detail="No unseeded train_test_split, shuffled KFold, or unguarded DataLoader(shuffle=True) calls found.",
+            )
+        )
+
+    # DET-05: Nondeterministic PyTorch / cuDNN settings
+    if "torch" in imported:
+        if cudnn_benchmark_true:
+            ln, snip = cudnn_benchmark_true[0]
+            findings.append(
+                DeterminismFinding(
+                    rule_id="DET-05",
+                    status=Status.FAIL,
+                    title="cudnn.benchmark = True Enabled",
+                    line=ln,
+                    snippet=snip,
+                    detail="cuDNN autotuning picks non-deterministic kernels across runs.",
+                    recommendation="Set torch.backends.cudnn.benchmark = False and torch.use_deterministic_algorithms(True).",
+                )
+            )
+        elif has_torch_deterministic_algo or has_cudnn_deterministic:
+            findings.append(
+                DeterminismFinding(
+                    rule_id="DET-05",
+                    status=Status.PASS,
+                    title="PyTorch Deterministic Algorithms Configured",
+                    detail="Script enables deterministic PyTorch/cuDNN behavior.",
+                )
+            )
+        else:
+            findings.append(
+                DeterminismFinding(
+                    rule_id="DET-05",
+                    status=Status.WARNING,
+                    title="PyTorch Deterministic Mode Not Explicit",
+                    detail="torch.use_deterministic_algorithms(True) was not detected.",
+                    recommendation="Enable torch.use_deterministic_algorithms(True) when comparing tight seed margins.",
+                )
+            )
+    else:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-05",
+                status=Status.NOT_RUN,
+                title="PyTorch Deterministic Backend Flags",
+                detail="PyTorch is not imported in this script.",
+            )
+        )
+
+    # DET-06: PYTHONHASHSEED awareness
+    if reads_pythonhashseed:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-06",
+                status=Status.PASS,
+                title="PYTHONHASHSEED Referenced",
+                detail="Script checks or references PYTHONHASHSEED; seedcheck runner also pins PYTHONHASHSEED=<seed> per subprocess.",
+            )
+        )
+    elif uses_set_iter:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-06",
+                status=Status.WARNING,
+                title="Set Iteration Without PYTHONHASHSEED Guard",
+                detail="Script iterates directly over set(...) without setting PYTHONHASHSEED; seedcheck pins PYTHONHASHSEED automatically during runs.",
+                recommendation="Sort set items before iterating or run under seedcheck so PYTHONHASHSEED is pinned.",
+            )
+        )
+    else:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-06",
+                status=Status.PASS,
+                title="Hash Seed Control",
+                detail="No unguarded set-iteration hazard detected; seedcheck pins PYTHONHASHSEED=<seed> per subprocess.",
+            )
+        )
+
+    # DET-07: Metric emission
+    if metric_emissions:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-07",
+                status=Status.PASS,
+                title="Machine-Readable Metric Output Detected",
+                detail=f"Found metric emission pattern(s): {', '.join(metric_emissions[:4])}.",
+            )
+        )
+    else:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-07",
+                status=Status.WARNING,
+                title="No Clear Metric Output Detected",
+                detail="No json.dump(s) or metric print statement found in AST.",
+                recommendation="Write structured JSON metrics to {out_json} or print 'metric=value' so seedcheck never reports MISSING_METRIC.",
+            )
+        )
+
+    # DET-08: Hardcoded seed=42 notice
+    if hardcoded_42_lines:
+        ln, snip = hardcoded_42_lines[0]
+        status_42 = Status.WARNING if not seed_args else Status.PASS
+        detail_42 = (
+            f"Hardcoded seed=42 default at line {ln}. "
+            + ("CLI '--seed' allows overriding, but keep multi-seed pre-registration active." if seed_args else "No CLI override detected: one lucky seed=42 is not a result.")
+        )
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-08",
+                status=status_42,
+                title="Seed=42 Default Footprint",
+                line=ln,
+                snippet=snip,
+                detail=detail_42,
+                recommendation="Pre-register at least 5 diverse seeds (e.g. 42, 101, 202, 303, 404) before running candidate comparisons.",
+            )
+        )
+    else:
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-08",
+                status=Status.PASS,
+                title="No Hardcoded Seed=42 Lock-In",
+                detail="No hardcoded seed=42 constant or default detected.",
+            )
+        )
+
+    statuses = {f.status for f in findings}
+    if Status.FAIL in statuses:
+        overall = Status.FAIL
+    elif Status.WARNING in statuses:
+        overall = Status.WARNING
+    elif Status.PASS in statuses:
+        overall = Status.PASS
+    else:
+        overall = Status.UNKNOWN
+
+    frameworks = sorted(pkg for pkg in ("torch", "numpy", "sklearn") if pkg in imported)
+    fail_cnt = sum(1 for f in findings if f.status == Status.FAIL)
+    warn_cnt = sum(1 for f in findings if f.status == Status.WARNING)
+    note = f"Static AST scan complete: {fail_cnt} failure(s), {warn_cnt} warning(s). User code was not executed or modified."
+
+    return DeterminismAudit(
+        script_path=path_str,
+        overall_status=overall,
+        detected_seed_args=seed_args,
+        detected_seed_calls=seed_calls,
+        detected_frameworks=frameworks,
+        metric_emissions=metric_emissions,
+        findings=findings,
+        summary_note=note,
+    )

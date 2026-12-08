@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seed-of-doubt"
+version = "0.1.0"
+description = "Lock pre-registered ML seed protocols with SHA-256, scan Python ASTs for determinism leaks, expose Seed-42 rank flips, and report every crashed seed."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "Himanshu Tripathi" }]
+keywords = ["reproducibility", "machine-learning", "random-seed", "experiment-tracking", "statistical-rigor", "ai-agent-skill"]
+
+[project.optional-dependencies]
+ml = ["torch>=2.0", "numpy>=1.24", "scikit-learn>=1.3"]
+
+[project.urls]
+Homepage = "https://github.com/himanshu5trpth/seed-of-doubt"
+Repository = "https://github.com/himanshu5trpth/seed-of-doubt"
+
+[project.scripts]
+seedcheck = "seedcheck:main"
+
+[tool.setuptools]
+package-dir = { "" = "seed-of-doubt/scripts" }
+py-modules = ["seedcheck"]
+packages = ["engine"]

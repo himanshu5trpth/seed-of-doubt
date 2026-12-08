@@ -1,0 +1,18 @@
+{
+  "name": "seed-of-doubt",
+  "displayName": "Seed of Doubt",
+  "version": "0.1.0",
+  "description": "Skeptical lab reviewer for ML and scientific experiments: scans Python ASTs for determinism leaks, seals pre-registered seed protocols with SHA-256, tracks crashed/NaN runs, and catches Seed-42 rank flips.",
+  "author": {
+    "name": "Himanshu Tripathi"
+  },
+  "homepage": "https://github.com/himanshu5trpth/seed-of-doubt",
+  "repository": "https://github.com/himanshu5trpth/seed-of-doubt",
+  "license": "MIT",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Run /seedcheck on this training script to scan for unseeded splits and cuDNN leaks",
+    "Seal a 5-seed protocol and run baseline vs candidate with --fail-on-flip",
+    "Generate a Predeclared Seed Ledger HTML report and LaTeX table for our multi-seed runs"
+  ]
+}

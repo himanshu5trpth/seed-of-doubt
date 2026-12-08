@@ -1,0 +1,18 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "seed-of-doubt-marketplace",
+  "owner": {
+    "name": "Himanshu Tripathi"
+  },
+  "metadata": {
+    "description": "Install Seed of Doubt (/seedcheck) directly from GitHub.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "seed-of-doubt",
+      "source": "./",
+      "description": "Pre-registered multi-seed verification, Python AST determinism scanning, crashed-seed accounting, and Seed-42 mirage detection."
+    }
+  ]
+}

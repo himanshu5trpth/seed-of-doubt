@@ -1,0 +1,11 @@
+{
+  "protocol": "examples/lucky-seed-42/protocol.seedcheck.json",
+  "seeds": [42, 101, 202, 303, 404],
+  "metric": "accuracy",
+  "direction": "higher",
+  "max_runs": 20,
+  "timeout_sec": 60,
+  "fail_on_flip": true,
+  "format": "terminal",
+  "verbose": false
+}

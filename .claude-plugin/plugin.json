@@ -1,0 +1,20 @@
+{
+  "name": "seed-of-doubt",
+  "version": "0.1.0",
+  "description": "Lock pre-registered ML seed lists with SHA-256, scan Python ASTs for determinism leaks, account for every crashed/NaN run, and catch Seed-42 rank flips.",
+  "author": {
+    "name": "Himanshu Tripathi"
+  },
+  "repository": "https://github.com/himanshu5trpth/seed-of-doubt",
+  "license": "MIT",
+  "keywords": [
+    "ai-agent-skill",
+    "reproducibility",
+    "machine-learning",
+    "random-seed",
+    "experiment-tracking",
+    "statistical-rigor",
+    "seedcheck",
+    "python-cli"
+  ]
+}
