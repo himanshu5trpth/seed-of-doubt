@@ -97,6 +97,24 @@ def scan_script(script_path: Path) -> DeterminismAudit:
         return lines[lineno - 1].strip()[:120]
 
     imported: set[str] = set()
+    import_aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+                bound_name = alias.asname or alias.name.split(".")[0]
+                import_aliases[bound_name] = alias.name if alias.asname else bound_name
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            imported.add(node.module.split(".")[0])
+            for alias in node.names:
+                if alias.name != "*":
+                    import_aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+
+    def resolved_name(node: ast.AST) -> str:
+        name = _dotted_name(node)
+        head, _, tail = name.partition(".")
+        return f"{import_aliases.get(head, head)}.{tail}" if tail else import_aliases.get(head, head)
+
     seed_args: list[str] = []
     seed_calls: list[str] = []
     metric_emissions: list[str] = []
@@ -113,18 +131,15 @@ def scan_script(script_path: Path) -> DeterminismAudit:
     has_cudnn_deterministic = False
     unseeded_splits: list[tuple[int, str, str]] = []
     unseeded_loaders: list[tuple[int, str]] = []
+    has_dataloader_call = False
+    lightning_seed_calls = 0
+    lightning_worker_issues: list[tuple[int, str, str]] = []
     hardcoded_42_lines: list[tuple[int, str]] = []
     reads_pythonhashseed = False
     uses_set_iter = False
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                imported.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module.split(".")[0])
-
-        elif isinstance(node, ast.Assign):
+        if isinstance(node, ast.Assign):
             for tgt in node.targets:
                 tname = _dotted_name(tgt)
                 if tname.endswith("cudnn.benchmark") and _const_value(node.value) is True:
@@ -142,7 +157,17 @@ def scan_script(script_path: Path) -> DeterminismAudit:
         elif isinstance(node, ast.Call):
             cname = _dotted_name(node.func)
             short = cname.split(".")[-1]
+            resolved = resolved_name(node.func)
             kws = _kw_map(node)
+            is_lightning_seed = resolved in {
+                "lightning.pytorch.seed_everything", "lightning.seed_everything",
+                "pytorch_lightning.seed_everything",
+            } or (cname in {"seed_everything", "pl.seed_everything", "lightning.seed_everything"}
+                  and cname.split(".")[0] not in import_aliases)
+            is_hf_seed = resolved in {
+                "accelerate.utils.set_seed", "accelerate.utils.random.set_seed",
+                "transformers.set_seed", "transformers.trainer_utils.set_seed",
+            }
 
             # Argparse seed arguments
             if short == "add_argument":
@@ -168,7 +193,26 @@ def scan_script(script_path: Path) -> DeterminismAudit:
                 has_torch_cuda_seed_call = True
                 uses_cuda = True
                 seed_calls.append(f"{cname}@L{node.lineno}")
-            elif cname in {"seed_everything", "pl.seed_everything", "lightning.seed_everything", "tf.random.set_seed"}:
+            elif is_hf_seed or is_lightning_seed:
+                has_random_seed_call = True
+                has_np_seed_call = True
+                has_torch_seed_call = True
+                has_torch_cuda_seed_call = True
+                seed_calls.append(f"{cname}@L{node.lineno}")
+                if is_lightning_seed:
+                    lightning_seed_calls += 1
+                    workers = kws.get("workers")
+                    if workers is None and len(node.args) >= 2:
+                        workers = node.args[1]
+                    if not isinstance(workers, ast.Constant) or workers.value is not True:
+                        if workers is None:
+                            reason = "workers=True is omitted"
+                        elif not isinstance(workers, ast.Constant):
+                            reason = "workers is a non-literal expression (expected workers=True)"
+                        else:
+                            reason = "workers is not literal True"
+                        lightning_worker_issues.append((node.lineno, line_snippet(node.lineno), reason))
+            elif cname == "tf.random.set_seed":
                 has_random_seed_call = True
                 has_np_seed_call = True
                 has_torch_seed_call = True
@@ -200,7 +244,8 @@ def scan_script(script_path: Path) -> DeterminismAudit:
                 if shuf is not None and _const_value(shuf) is True:
                     if rs is None or (isinstance(rs, ast.Constant) and rs.value is None):
                         unseeded_splits.append((node.lineno, short, line_snippet(node.lineno)))
-            elif short == "DataLoader":
+            elif resolved == "torch.utils.data.DataLoader" or (cname == "DataLoader" and cname not in import_aliases):
+                has_dataloader_call = True
                 shuf = kws.get("shuffle")
                 gen = kws.get("generator")
                 if shuf is not None and _const_value(shuf) is True and gen is None:
@@ -316,7 +361,7 @@ def scan_script(script_path: Path) -> DeterminismAudit:
                     rule_id="DET-03",
                     status=Status.PASS,
                     title="PyTorch Seeded",
-                    detail="Detected torch.manual_seed(...) call.",
+                    detail="Detected PyTorch-compatible seed call.",
                 )
             )
     else:
@@ -343,7 +388,20 @@ def scan_script(script_path: Path) -> DeterminismAudit:
                 recommendation="Pass a fixed random_state (separate from model seed for fixed-split comparisons) to train_test_split / KFold.",
             )
         )
-    elif unseeded_loaders:
+    elif has_dataloader_call and lightning_worker_issues:
+        first_ln, snip, reason = lightning_worker_issues[0]
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-04",
+                status=Status.WARNING,
+                title="Lightning DataLoader Workers Not Seeded",
+                line=first_ln,
+                snippet=snip,
+                detail=f"Found {len(lightning_worker_issues)} seed_everything call(s) without literal workers=True while DataLoader is used; {reason}.",
+                recommendation="Pass workers=True to every Lightning seed_everything call when using DataLoader.",
+            )
+        )
+    elif unseeded_loaders and not lightning_seed_calls:
         first_ln, snip = unseeded_loaders[0]
         findings.append(
             DeterminismFinding(

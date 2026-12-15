@@ -57,6 +57,12 @@ def _run_cli(args: list[str]) -> tuple[int, str]:
 
 
 class TestDeterminismScanner(unittest.TestCase):
+    def _scan_source(self, source: str) -> dict[str, object]:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "experiment.py"
+            script.write_text(source, encoding="utf-8")
+            return {finding.rule_id: finding for finding in scan_script(script).findings}
+
     def test_leaky_script_flags_hazards_without_mutation(self) -> None:
         before_bytes = LEAKY_PY.read_bytes()
         audit = scan_script(LEAKY_PY)
@@ -81,6 +87,106 @@ class TestDeterminismScanner(unittest.TestCase):
     def test_missing_script_returns_unknown(self) -> None:
         audit = scan_script(ROOT_DIR / "does_not_exist_12345.py")
         self.assertEqual(audit.overall_status, Status.UNKNOWN)
+
+    def test_hugging_face_seed_import_forms(self) -> None:
+        cases = {
+            "accelerate module": "import accelerate.utils\naccelerate.utils.set_seed(42)",
+            "accelerate module alias": "import accelerate as acc\nacc.utils.set_seed(42)",
+            "accelerate submodule alias": "import accelerate.utils as au\nau.set_seed(42)",
+            "accelerate from utils": "from accelerate import utils as u\nu.set_seed(42)",
+            "accelerate direct": "from accelerate.utils import set_seed\nset_seed(42)",
+            "accelerate direct alias": "from accelerate.utils import set_seed as hf_seed\nhf_seed(42)",
+            "accelerate random submodule": "import accelerate.utils.random as ar\nar.set_seed(42)",
+            "transformers module": "import transformers\ntransformers.set_seed(42)",
+            "transformers module alias": "import transformers as tr\ntr.set_seed(42)",
+            "transformers direct": "from transformers import set_seed\nset_seed(42)",
+            "transformers direct alias": "from transformers import set_seed as hf_seed\nhf_seed(42)",
+            "transformers submodule alias": "import transformers.trainer_utils as tu\ntu.set_seed(42)",
+        }
+        for label, source in cases.items():
+            with self.subTest(label=label):
+                findings = self._scan_source(f"import torch\ntorch.cuda.is_available()\n{source}\n")
+                self.assertEqual(findings["DET-02"].status, Status.PASS)
+                self.assertEqual(findings["DET-03"].status, Status.PASS)
+
+    def test_lightning_workers_true_guards_dataloaders(self) -> None:
+        seed_forms = {
+            "lightning module": "import lightning.pytorch\nlightning.pytorch.seed_everything",
+            "lightning alias": "import lightning.pytorch as lp\nlp.seed_everything",
+            "lightning direct alias": "from lightning.pytorch import seed_everything as se\nse",
+            "lightning root": "import lightning\nlightning.seed_everything",
+            "lightning root direct": "from lightning import seed_everything\nseed_everything",
+            "legacy module": "import pytorch_lightning as pl\npl.seed_everything",
+            "legacy direct": "from pytorch_lightning import seed_everything as se\nse",
+            "unqualified fallback": "\nseed_everything",
+            "pl fallback": "\npl.seed_everything",
+        }
+        loaders = {
+            "plain": "from torch.utils.data import DataLoader\nDataLoader(ds)",
+            "shuffled": "from torch.utils.data import DataLoader\nDataLoader(ds, shuffle=True)",
+            "direct alias": "from torch.utils.data import DataLoader as DL\nDL(ds, shuffle=True)",
+            "data alias": "from torch.utils import data\ndata.DataLoader(ds, shuffle=True)",
+        }
+        for seed_label, seed_form in seed_forms.items():
+            import_line, call_name = seed_form.split("\n")
+            for loader_label, loader_source in loaders.items():
+                with self.subTest(seed=seed_label, loader=loader_label):
+                    source = f"import torch\n{import_line}\n{loader_source}\n{call_name}(42, workers=True)\n"
+                    findings = self._scan_source(source)
+                    for rule_id in ("DET-02", "DET-03", "DET-04"):
+                        self.assertEqual(findings[rule_id].status, Status.PASS)
+
+    def test_lightning_workers_required_only_with_dataloader(self) -> None:
+        worker_forms = {
+            "omitted": "lp.seed_everything(42)",
+            "false": "lp.seed_everything(42, workers=False)",
+            "variable": "lp.seed_everything(42, workers=flag)",
+            "positional false": "lp.seed_everything(42, False)",
+            "one of two calls": "lp.seed_everything(42, workers=True)\nlp.seed_everything(101)",
+        }
+        for label, call in worker_forms.items():
+            with self.subTest(label=label, dataloader=True):
+                source = f"import lightning.pytorch as lp\nfrom torch.utils.data import DataLoader\nDataLoader(ds)\n{call}\n"
+                findings = self._scan_source(source)
+                self.assertEqual(findings["DET-04"].status, Status.WARNING)
+                if label == "variable":
+                    self.assertIn("non-literal", findings["DET-04"].detail)
+            if label in {"omitted", "false"}:
+                with self.subTest(label=label, dataloader=False):
+                    source = f"import lightning.pytorch as lp\nlp.seed_everything(42{', workers=False' if label == 'false' else ''})\n"
+                    findings = self._scan_source(source)
+                    self.assertEqual(findings["DET-04"].status, Status.PASS)
+
+    def test_lightning_positional_workers_true(self) -> None:
+        source = "import lightning.pytorch as lp\nfrom torch.utils.data import DataLoader\nlp.seed_everything(42, True)\nDataLoader(ds, shuffle=True)\n"
+        findings = self._scan_source(source)
+        self.assertEqual(findings["DET-04"].status, Status.PASS)
+
+    def test_hugging_face_seed_does_not_require_workers(self) -> None:
+        for seed_source in ("import accelerate.utils\naccelerate.utils.set_seed(42)",
+                            "import transformers\ntransformers.set_seed(42)"):
+            for shuffle, expected in ((False, Status.PASS), (True, Status.WARNING)):
+                with self.subTest(seed=seed_source, shuffle=shuffle):
+                    source = f"from torch.utils.data import DataLoader\n{seed_source}\nDataLoader(ds{', shuffle=True' if shuffle else ''})\n"
+                    findings = self._scan_source(source)
+                    self.assertEqual(findings["DET-04"].status, expected)
+
+    def test_unrelated_set_seed_calls_do_not_count(self) -> None:
+        calls = ("sampler.set_seed(epoch)", "obj.set_seed(42)", "set_seed(42)",
+                 "from unrelated import set_seed\nset_seed(42)",
+                 "import unrelated as pl\npl.seed_everything(42)",
+                 "from unrelated import seed_everything\nseed_everything(42)")
+        for call in calls:
+            with self.subTest(call=call):
+                source = f"import random, numpy as np, torch\nrandom.random()\nnp.random.random()\n{call}\n"
+                findings = self._scan_source(source)
+                self.assertEqual(findings["DET-02"].status, Status.FAIL)
+                self.assertEqual(findings["DET-03"].status, Status.FAIL)
+
+    def test_tensorflow_seed_does_not_claim_cuda_seeding(self) -> None:
+        source = "import torch, tensorflow as tf\ntorch.cuda.is_available()\ntf.random.set_seed(42)\n"
+        findings = self._scan_source(source)
+        self.assertEqual(findings["DET-03"].status, Status.WARNING)
 
 
 class TestProtocolManifest(unittest.TestCase):
