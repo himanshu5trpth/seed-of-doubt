@@ -188,6 +188,75 @@ class TestDeterminismScanner(unittest.TestCase):
         findings = self._scan_source(source)
         self.assertEqual(findings["DET-03"].status, Status.WARNING)
 
+    def test_import_resolution_is_scope_aware(self) -> None:
+        negative_cases = {
+            "local import does not seed module call": (
+                "def helper():\n"
+                "    from transformers import set_seed\n"
+                "set_seed(42)\n"
+            ),
+            "local import does not leak to sibling function": (
+                "def a():\n"
+                "    from transformers import set_seed\n"
+                "def b():\n"
+                "    set_seed(42)\n"
+            ),
+            "parameter shadows module import": (
+                "from transformers import set_seed\n"
+                "def run(set_seed):\n"
+                "    set_seed(42)\n"
+            ),
+            "local def shadows module import": (
+                "from transformers import set_seed\n"
+                "def run():\n"
+                "    def set_seed(x):\n"
+                "        return x\n"
+                "    set_seed(42)\n"
+            ),
+            "class body import does not leak to method": (
+                "class Runner:\n"
+                "    from transformers import set_seed\n"
+                "    def run(self):\n"
+                "        set_seed(42)\n"
+            ),
+            "class body import does not leak to module": (
+                "class Runner:\n"
+                "    from transformers import set_seed\n"
+                "set_seed(42)\n"
+            ),
+        }
+        for label, body in negative_cases.items():
+            with self.subTest(case=label):
+                source = f"import random, numpy as np, torch\nrandom.random()\nnp.random.random()\n{body}"
+                findings = self._scan_source(source)
+                self.assertEqual(findings["DET-02"].status, Status.FAIL)
+                self.assertEqual(findings["DET-03"].status, Status.FAIL)
+
+        positive_cases = {
+            "local import used in same function": (
+                "def train():\n"
+                "    from transformers import set_seed\n"
+                "    set_seed(42)\n"
+            ),
+            "module import used in function": (
+                "from transformers import set_seed\n"
+                "def train():\n"
+                "    set_seed(42)\n"
+            ),
+            "module import used in nested function": (
+                "def outer():\n"
+                "    from accelerate.utils import set_seed as hf_seed\n"
+                "    def inner():\n"
+                "        hf_seed(42)\n"
+            ),
+        }
+        for label, body in positive_cases.items():
+            with self.subTest(case=label):
+                source = f"import random, numpy as np, torch\ntorch.cuda.is_available()\nrandom.random()\nnp.random.random()\n{body}"
+                findings = self._scan_source(source)
+                self.assertEqual(findings["DET-02"].status, Status.PASS)
+                self.assertEqual(findings["DET-03"].status, Status.PASS)
+
 
 class TestProtocolManifest(unittest.TestCase):
     def test_sha256_seal_and_tamper_detection(self) -> None:
