@@ -97,6 +97,96 @@ def scan_script(script_path: Path) -> DeterminismAudit:
         return lines[lineno - 1].strip()[:120]
 
     imported: set[str] = set()
+
+    def _bind_target(target: ast.AST, bindings: dict[str, str | None]) -> None:
+        if isinstance(target, ast.Name):
+            bindings[target.id] = None
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                _bind_target(elt, bindings)
+        elif isinstance(target, ast.Starred):
+            _bind_target(target.value, bindings)
+
+    def _collect_scope_bindings(stmts: list[ast.stmt]) -> dict[str, str | None]:
+        bindings: dict[str, str | None] = {}
+
+        def walk_block(block: list[ast.stmt]) -> None:
+            for stmt in block:
+                if isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        imported.add(alias.name.split(".")[0])
+                        bound_name = alias.asname or alias.name.split(".")[0]
+                        bindings[bound_name] = alias.name if alias.asname else bound_name
+                elif isinstance(stmt, ast.ImportFrom):
+                    if stmt.level == 0 and stmt.module:
+                        imported.add(stmt.module.split(".")[0])
+                        for alias in stmt.names:
+                            if alias.name != "*":
+                                bindings[alias.asname or alias.name] = f"{stmt.module}.{alias.name}"
+                    else:
+                        for alias in stmt.names:
+                            if alias.name != "*":
+                                bindings[alias.asname or alias.name] = None
+                elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    bindings[stmt.name] = None
+                elif isinstance(stmt, ast.Assign):
+                    for tgt in stmt.targets:
+                        _bind_target(tgt, bindings)
+                elif isinstance(stmt, ast.AnnAssign):
+                    if stmt.value is not None:
+                        _bind_target(stmt.target, bindings)
+                elif isinstance(stmt, ast.AugAssign):
+                    _bind_target(stmt.target, bindings)
+                elif isinstance(stmt, ast.If):
+                    walk_block(stmt.body)
+                    walk_block(stmt.orelse)
+                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    _bind_target(stmt.target, bindings)
+                    walk_block(stmt.body)
+                    walk_block(stmt.orelse)
+                elif isinstance(stmt, ast.While):
+                    walk_block(stmt.body)
+                    walk_block(stmt.orelse)
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        if item.optional_vars is not None:
+                            _bind_target(item.optional_vars, bindings)
+                    walk_block(stmt.body)
+                elif isinstance(stmt, ast.Try) or type(stmt).__name__ == "TryStar":
+                    walk_block(stmt.body)
+                    for handler in stmt.handlers:
+                        if handler.name:
+                            bindings[handler.name] = None
+                        walk_block(handler.body)
+                    walk_block(stmt.orelse)
+                    walk_block(stmt.finalbody)
+                elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                    for case in stmt.cases:
+                        walk_block(case.body)
+
+        walk_block(stmts)
+        return bindings
+
+    scopes: list[tuple[str, dict[str, str | None]]] = [("module", _collect_scope_bindings(tree.body))]
+
+    def _lookup_binding(head: str) -> tuple[bool, str | None]:
+        last_idx = len(scopes) - 1
+        for idx in range(last_idx, -1, -1):
+            kind, frame = scopes[idx]
+            if kind == "class" and idx != last_idx:
+                continue
+            if head in frame:
+                return True, frame[head]
+        return False, None
+
+    def resolved_name(node: ast.AST) -> tuple[str, bool]:
+        name = _dotted_name(node)
+        head, _, tail = name.partition(".")
+        is_bound, target = _lookup_binding(head)
+        if target is not None:
+            return (f"{target}.{tail}" if tail else target), True
+        return name, is_bound
+
     seed_args: list[str] = []
     seed_calls: list[str] = []
     metric_emissions: list[str] = []
@@ -113,18 +203,86 @@ def scan_script(script_path: Path) -> DeterminismAudit:
     has_cudnn_deterministic = False
     unseeded_splits: list[tuple[int, str, str]] = []
     unseeded_loaders: list[tuple[int, str]] = []
+    has_dataloader_call = False
+    lightning_seed_calls = 0
+    lightning_worker_issues: list[tuple[int, str, str]] = []
     hardcoded_42_lines: list[tuple[int, str]] = []
     reads_pythonhashseed = False
     uses_set_iter = False
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                imported.add(alias.name.split(".")[0])
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module.split(".")[0])
+    def _arg_shadow_bindings(args: ast.arguments) -> dict[str, str | None]:
+        shadows: dict[str, str | None] = {}
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+            shadows[arg.arg] = None
+        if args.vararg is not None:
+            shadows[args.vararg.arg] = None
+        if args.kwarg is not None:
+            shadows[args.kwarg.arg] = None
+        return shadows
 
-        elif isinstance(node, ast.Assign):
+    class _ScannerVisitor(ast.NodeVisitor):
+        def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            for dec in node.decorator_list:
+                self.visit(dec)
+            for default in node.args.defaults:
+                self.visit(default)
+            for kw_default in node.args.kw_defaults:
+                if kw_default is not None:
+                    self.visit(kw_default)
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                if arg.annotation is not None:
+                    self.visit(arg.annotation)
+            if node.args.vararg and node.args.vararg.annotation is not None:
+                self.visit(node.args.vararg.annotation)
+            if node.args.kwarg and node.args.kwarg.annotation is not None:
+                self.visit(node.args.kwarg.annotation)
+            if node.returns is not None:
+                self.visit(node.returns)
+
+            frame = _arg_shadow_bindings(node.args)
+            frame.update(_collect_scope_bindings(node.body))
+            scopes.append(("function", frame))
+            try:
+                for stmt in node.body:
+                    self.visit(stmt)
+            finally:
+                scopes.pop()
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self._visit_func(node)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self._visit_func(node)
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            for dec in node.decorator_list:
+                self.visit(dec)
+            for base in node.bases:
+                self.visit(base)
+            for kw in node.keywords:
+                self.visit(kw)
+
+            scopes.append(("class", _collect_scope_bindings(node.body)))
+            try:
+                for stmt in node.body:
+                    self.visit(stmt)
+            finally:
+                scopes.pop()
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            for default in node.args.defaults:
+                self.visit(default)
+            for kw_default in node.args.kw_defaults:
+                if kw_default is not None:
+                    self.visit(kw_default)
+            scopes.append(("function", _arg_shadow_bindings(node.args)))
+            try:
+                self.visit(node.body)
+            finally:
+                scopes.pop()
+
+        def visit_Assign(self, node: ast.Assign) -> None:
+            nonlocal has_cudnn_deterministic, reads_pythonhashseed
             for tgt in node.targets:
                 tname = _dotted_name(tgt)
                 if tname.endswith("cudnn.benchmark") and _const_value(node.value) is True:
@@ -138,11 +296,26 @@ def scan_script(script_path: Path) -> DeterminismAudit:
                     base = _dotted_name(tgt.value)
                     if base in {"os.environ", "environ"} and _const_value(tgt.slice) == "PYTHONHASHSEED":
                         reads_pythonhashseed = True
+            self.generic_visit(node)
 
-        elif isinstance(node, ast.Call):
+        def visit_Call(self, node: ast.Call) -> None:
+            nonlocal has_random_seed_call, has_np_seed_call, has_torch_seed_call
+            nonlocal has_torch_cuda_seed_call, uses_cuda, has_random_rng_use, has_np_rng_use
+            nonlocal has_torch_deterministic_algo, has_dataloader_call, lightning_seed_calls
+            nonlocal reads_pythonhashseed
+
             cname = _dotted_name(node.func)
             short = cname.split(".")[-1]
+            resolved, is_bound = resolved_name(node.func)
             kws = _kw_map(node)
+            is_lightning_seed = resolved in {
+                "lightning.pytorch.seed_everything", "lightning.seed_everything",
+                "pytorch_lightning.seed_everything",
+            } or (cname in {"seed_everything", "pl.seed_everything", "lightning.seed_everything"} and not is_bound)
+            is_hf_seed = resolved in {
+                "accelerate.utils.set_seed", "accelerate.utils.random.set_seed",
+                "transformers.set_seed", "transformers.trainer_utils.set_seed",
+            }
 
             # Argparse seed arguments
             if short == "add_argument":
@@ -168,7 +341,26 @@ def scan_script(script_path: Path) -> DeterminismAudit:
                 has_torch_cuda_seed_call = True
                 uses_cuda = True
                 seed_calls.append(f"{cname}@L{node.lineno}")
-            elif cname in {"seed_everything", "pl.seed_everything", "lightning.seed_everything", "tf.random.set_seed"}:
+            elif is_hf_seed or is_lightning_seed:
+                has_random_seed_call = True
+                has_np_seed_call = True
+                has_torch_seed_call = True
+                has_torch_cuda_seed_call = True
+                seed_calls.append(f"{cname}@L{node.lineno}")
+                if is_lightning_seed:
+                    lightning_seed_calls += 1
+                    workers = kws.get("workers")
+                    if workers is None and len(node.args) >= 2:
+                        workers = node.args[1]
+                    if not isinstance(workers, ast.Constant) or workers.value is not True:
+                        if workers is None:
+                            reason = "workers=True is omitted"
+                        elif not isinstance(workers, ast.Constant):
+                            reason = "workers is a non-literal expression (expected workers=True)"
+                        else:
+                            reason = "workers is not literal True"
+                        lightning_worker_issues.append((node.lineno, line_snippet(node.lineno), reason))
+            elif cname == "tf.random.set_seed":
                 has_random_seed_call = True
                 has_np_seed_call = True
                 has_torch_seed_call = True
@@ -200,7 +392,8 @@ def scan_script(script_path: Path) -> DeterminismAudit:
                 if shuf is not None and _const_value(shuf) is True:
                     if rs is None or (isinstance(rs, ast.Constant) and rs.value is None):
                         unseeded_splits.append((node.lineno, short, line_snippet(node.lineno)))
-            elif short == "DataLoader":
+            elif resolved == "torch.utils.data.DataLoader" or (cname == "DataLoader" and not is_bound):
+                has_dataloader_call = True
                 shuf = kws.get("shuffle")
                 gen = kws.get("generator")
                 if shuf is not None and _const_value(shuf) is True and gen is None:
@@ -218,14 +411,22 @@ def scan_script(script_path: Path) -> DeterminismAudit:
                 if any(tok in txt for tok in ("acc", "loss", "f1", "auc", "rmse", "mae", "score", "metric")):
                     metric_emissions.append(f"print@L{node.lineno}")
 
-        elif isinstance(node, ast.Attribute):
+            self.generic_visit(node)
+
+        def visit_Attribute(self, node: ast.Attribute) -> None:
+            nonlocal uses_cuda
             dname = _dotted_name(node)
             if ".cuda" in dname or dname.endswith(".cuda"):
                 uses_cuda = True
+            self.generic_visit(node)
 
-        elif isinstance(node, ast.For) and isinstance(node.iter, ast.Call):
-            if _dotted_name(node.iter.func) == "set":
+        def visit_For(self, node: ast.For) -> None:
+            nonlocal uses_set_iter
+            if isinstance(node.iter, ast.Call) and _dotted_name(node.iter.func) == "set":
                 uses_set_iter = True
+            self.generic_visit(node)
+
+    _ScannerVisitor().visit(tree)
 
     if "PYTHONHASHSEED" in source:
         reads_pythonhashseed = True
@@ -316,7 +517,7 @@ def scan_script(script_path: Path) -> DeterminismAudit:
                     rule_id="DET-03",
                     status=Status.PASS,
                     title="PyTorch Seeded",
-                    detail="Detected torch.manual_seed(...) call.",
+                    detail="Detected PyTorch-compatible seed call.",
                 )
             )
     else:
@@ -343,7 +544,20 @@ def scan_script(script_path: Path) -> DeterminismAudit:
                 recommendation="Pass a fixed random_state (separate from model seed for fixed-split comparisons) to train_test_split / KFold.",
             )
         )
-    elif unseeded_loaders:
+    elif has_dataloader_call and lightning_worker_issues:
+        first_ln, snip, reason = lightning_worker_issues[0]
+        findings.append(
+            DeterminismFinding(
+                rule_id="DET-04",
+                status=Status.WARNING,
+                title="Lightning DataLoader Workers Not Seeded",
+                line=first_ln,
+                snippet=snip,
+                detail=f"Found {len(lightning_worker_issues)} seed_everything call(s) without literal workers=True while DataLoader is used; {reason}.",
+                recommendation="Pass workers=True to every Lightning seed_everything call when using DataLoader.",
+            )
+        )
+    elif unseeded_loaders and not lightning_seed_calls:
         first_ln, snip = unseeded_loaders[0]
         findings.append(
             DeterminismFinding(
