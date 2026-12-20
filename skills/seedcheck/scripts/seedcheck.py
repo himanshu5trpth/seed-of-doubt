@@ -45,6 +45,7 @@ from engine.protocol_manifest import (
 )
 from engine.stability_analyzer import (
     analyze_stability,
+    render_csv,
     render_html_ledger,
     render_json,
     render_latex,
@@ -112,6 +113,8 @@ def _write_or_print(text: str, output_path: str | None, *, dry_run: bool = False
 def _render_report(report: SeedcheckReport, fmt: str, *, verbose: bool, quiet: bool) -> str:
     if fmt == "json":
         return render_json(report)
+    if fmt == "csv":
+        return render_csv(report)
     if fmt == "markdown":
         return render_markdown(report)
     if fmt == "html":
@@ -140,7 +143,7 @@ def _add_common_flags(p: argparse.ArgumentParser, *, is_subparser: bool = False)
     p.add_argument(
         "--format",
         "-f",
-        choices=["terminal", "json", "markdown", "html", "latex"],
+        choices=["terminal", "json", "csv", "markdown", "html", "latex"],
         default=sup if is_subparser else None,
         help="Output format (default: terminal).",
     )
