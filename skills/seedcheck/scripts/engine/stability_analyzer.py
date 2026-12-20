@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import html
+import io
 import json
 import math
 import statistics
@@ -337,6 +339,26 @@ def _fmt_num(val: float | None, digits: int = 4, signed: bool = False) -> str:
 
 def render_json(report: SeedcheckReport) -> str:
     return json.dumps(report.to_dict(), indent=2) + "\n"
+
+
+def render_csv(report: SeedcheckReport) -> str:
+    """Export one row per recorded trial, including unsuccessful runs."""
+    out = io.StringIO(newline="")
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow([
+        "arm", "seed", "status", "metric_name", "metric_value",
+        "paired_delta", "duration_sec", "returncode",
+    ])
+    deltas = report.comparison.paired_deltas if report.comparison else {}
+    for trial in report.trials:
+        delta = None
+        if trial.arm == "candidate" and trial.status == TrialStatus.OK:
+            delta = deltas.get(trial.seed)
+        writer.writerow([
+            trial.arm, trial.seed, trial.status, trial.metric_name, trial.metric_value,
+            delta, trial.duration_sec, trial.returncode,
+        ])
+    return out.getvalue()
 
 
 def render_terminal(report: SeedcheckReport, *, verbose: bool = False, quiet: bool = False) -> str:

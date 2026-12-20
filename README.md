@@ -81,6 +81,7 @@ seedcheck doctor
 seedcheck scan examples/lucky-seed-42/leaky_train.py --verbose
 seedcheck demo --verbose
 seedcheck demo --dry-run --format latex
+seedcheck demo --dry-run --format csv > trials.csv
 seedcheck run --protocol examples/lucky-seed-42/protocol.seedcheck.json --format html --output seed_ledger.html
 seedcheck compare examples/lucky-seed-42/precomputed_runs/mirage_ledger.json --protocol examples/lucky-seed-42/protocol.seedcheck.json --fail-on-flip
 ```
@@ -107,7 +108,11 @@ seedcheck compare examples/lucky-seed-42/precomputed_runs/mirage_ledger.json --p
 | `seedcheck install-host HOST --workspace DIR` | Copy the portable `/seedcheck` skill into `claude`, `antigravity`, `codex`, or `cursor` |
 | `seedcheck doctor` | Check Python version, zero-dependency core, optional `torch`/`numpy`/`sklearn`, and fixtures |
 
-Supported options: `--script`, `--protocol`, `--seeds`, `--metric`, `--direction {higher,lower}`, `--baseline-cmd`, `--candidate-cmd`, `--max-runs`, `--timeout-sec`, `--runs-dir`, `--resume`, `--fail-on-flip`, `--config`, `--output`, `--format {terminal,json,markdown,html,latex}`, `--verbose`, `--quiet`, `--dry-run`, `--help`, `--version`.
+Supported options: `--script`, `--protocol`, `--seeds`, `--metric`, `--direction {higher,lower}`, `--baseline-cmd`, `--candidate-cmd`, `--max-runs`, `--timeout-sec`, `--runs-dir`, `--resume`, `--fail-on-flip`, `--config`, `--output`, `--format {terminal,json,csv,markdown,html,latex}`, `--verbose`, `--quiet`, `--dry-run`, `--help`, `--version`.
+
+CSV reports keep one row per recorded trial, including crashes and non-finite results.
+Missing values are blank. Only paired candidate rows carry a `paired_delta`.
+A positive delta means the candidate improved, even when lower scores are better.
 
 ## Testing
 

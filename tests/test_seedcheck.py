@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import os
@@ -29,7 +30,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import seedcheck  # noqa: E402
 from engine.determinism_scanner import scan_script  # noqa: E402
 from engine.experiment_runner import run_protocol_trials  # noqa: E402
-from engine.models import Status, TrialStatus  # noqa: E402
+from engine.models import SeedTrialRecord, SeedcheckReport, Status, TrialStatus  # noqa: E402
 from engine.protocol_manifest import (  # noqa: E402
     check_protocol_amendments,
     create_protocol,
@@ -38,6 +39,7 @@ from engine.protocol_manifest import (  # noqa: E402
 )
 from engine.stability_analyzer import (  # noqa: E402
     analyze_stability,
+    render_csv,
     render_html_ledger,
     render_latex,
 )
@@ -435,6 +437,41 @@ class TestMultiSeedExecutionAndMirage(unittest.TestCase):
 
 
 class TestReportersAndCLI(unittest.TestCase):
+    def test_csv_keeps_failed_trials_and_quotes_metric_names(self) -> None:
+        metric = 'loss, "validation"'
+        report = SeedcheckReport(
+            timestamp="", mode="run", overall_status=Status.FAIL,
+            trials=[
+                SeedTrialRecord("baseline", 42, TrialStatus.FAILED_NONZERO, metric,
+                                duration_sec=1.25, returncode=7),
+                SeedTrialRecord("candidate", 42, TrialStatus.NAN_METRIC, metric, returncode=0),
+            ],
+        )
+        rows = list(csv.reader(io.StringIO(render_csv(report))))
+        self.assertEqual(rows, [
+            ["arm", "seed", "status", "metric_name", "metric_value",
+             "paired_delta", "duration_sec", "returncode"],
+            ["baseline", "42", "FAILED_NONZERO", metric, "", "", "1.25", "7"],
+            ["candidate", "42", "NAN_METRIC", metric, "", "", "0.0", "0"],
+        ])
+
+    def test_demo_csv_matches_json_ledger(self) -> None:
+        code, output = _run_cli(["demo", "--dry-run", "--format", "csv"])
+        self.assertEqual(code, 0)
+        rows = list(csv.DictReader(io.StringIO(output)))
+        _, json_output = _run_cli(["demo", "--dry-run", "--format", "json"])
+        ledger = json.loads(json_output)
+        deltas = ledger["comparison"]["paired_deltas"]
+        self.assertTrue(deltas)
+        self.assertEqual(len(rows), len(ledger["trials"]))
+        for row, trial in zip(rows, ledger["trials"]):
+            with self.subTest(arm=trial["arm"], seed=trial["seed"]):
+                self.assertEqual(row["arm"], trial["arm"])
+                self.assertEqual(int(row["seed"]), trial["seed"])
+                self.assertEqual(float(row["metric_value"]), trial["metric_value"])
+                expected = deltas.get(row["seed"], "") if row["arm"] == "candidate" else ""
+                self.assertEqual(row["paired_delta"], str(expected))
+
     def test_dry_run_precomputed_and_latex_html_exports(self) -> None:
         code, out = _run_cli(["demo", "--dry-run", "--format", "latex"])
         self.assertEqual(code, 0)
