@@ -282,8 +282,17 @@ def scan_script(script_path: Path) -> DeterminismAudit:
                 scopes.pop()
 
         def visit_Assign(self, node: ast.Assign) -> None:
+            self._check_assignment(node, node.targets)
+            self.generic_visit(node)
+
+        def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+            if node.value is not None:
+                self._check_assignment(node, [node.target])
+            self.generic_visit(node)
+
+        def _check_assignment(self, node: ast.Assign | ast.AnnAssign, targets: list[ast.expr]) -> None:
             nonlocal has_cudnn_deterministic, reads_pythonhashseed
-            for tgt in node.targets:
+            for tgt in targets:
                 tname = _dotted_name(tgt)
                 if tname.endswith("cudnn.benchmark") and _const_value(node.value) is True:
                     cudnn_benchmark_true.append((node.lineno, line_snippet(node.lineno)))
@@ -296,7 +305,6 @@ def scan_script(script_path: Path) -> DeterminismAudit:
                     base = _dotted_name(tgt.value)
                     if base in {"os.environ", "environ"} and _const_value(tgt.slice) == "PYTHONHASHSEED":
                         reads_pythonhashseed = True
-            self.generic_visit(node)
 
         def visit_Call(self, node: ast.Call) -> None:
             nonlocal has_random_seed_call, has_np_seed_call, has_torch_seed_call

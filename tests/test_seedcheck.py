@@ -65,6 +65,15 @@ class TestDeterminismScanner(unittest.TestCase):
             script.write_text(source, encoding="utf-8")
             return {finding.rule_id: finding for finding in scan_script(script).findings}
 
+    def test_annotated_seed_defaults(self) -> None:
+        for name in ("seed", "RANDOM_SEED", "default_seed"):
+            with self.subTest(name=name):
+                findings = self._scan_source(f"{name}: int = 42\n")
+                self.assertEqual(findings["DET-08"].status, Status.WARNING)
+        for source in ("seed: int", "seed: int = 7", "other: int = 42"):
+            with self.subTest(source=source):
+                self.assertEqual(self._scan_source(source)["DET-08"].status, Status.PASS)
+
     def test_leaky_script_flags_hazards_without_mutation(self) -> None:
         before_bytes = LEAKY_PY.read_bytes()
         audit = scan_script(LEAKY_PY)
